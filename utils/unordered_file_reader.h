@@ -10,6 +10,7 @@
 #include "configs.h"
 #include "utils/simple_queue.h"
 #include "utils/type_allocator.h"
+#include <cstring>
 #include <thread>
 #include <condition_variable>
 #include <mutex>
@@ -333,8 +334,12 @@ private:
                 int wait_result = io_uring_peek_cqe(&ring, &cqe);
                 if (wait_result == 0) {
                     // process this cqe
-                    SYSCALL(cqe->res);
                     auto *request = (ReadRequest *) io_uring_cqe_get_data(cqe);
+                    // The buffer holds stale data unless the whole read succeeded.
+                    CHECK_EQ((long long) cqe->res, (long long) request->read_size)
+                            << "Read failed in file " << request->file->file_index
+                            << " at offset " << request->offset << ": "
+                            << (cqe->res < 0 ? std::strerror(-cqe->res) : "short read");
                     // add data to buffer queue
                     reader->Push(request->data, request->read_size / sizeof(T),
                                  request->file->file_index,
