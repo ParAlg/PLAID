@@ -5,77 +5,62 @@
 #ifndef SORTING_FILTER_H
 #define SORTING_FILTER_H
 
+#include <cstring>
+#include <map>
+
+#include "plaidio/chunk_reader.h"
+#include "plaidio/disks.h"
+#include "plaidio/fd_io.h"
+#include "plaidio/file_writer.h"
 #include "utils/file_info.h"
-#include "utils/unordered_file_reader.h"
-#include "utils/unordered_file_writer.h"
+#include "utils/file_utils.h"
 
 #include "parlay/primitives.h"
 
 template<typename T>
 FileInfo FilterFile(const FileInfo &in_file, const std::string &out_file, const std::function<bool(const T)> predicate) {
-    struct QueueData {
-        T *ptr;
-        size_t size;
-        size_t index;
-
-        QueueData(T *ptr, size_t size, size_t index) : ptr(ptr), size(size), index(index) {}
-    };
-    const auto cmp = [](QueueData a, QueueData b) {
-        return a.index > b.index;
-    };
-    UnorderedFileReader<T> reader;
-    reader.PrepFiles({in_file});
-    reader.Start();
-    UnorderedFileWriter<T> writer(out_file);
-    std::priority_queue<QueueData, std::vector<QueueData>, decltype(cmp)> queue(cmp);
+    plaidio::ChunkReader reader(ToPlaidioFiles({in_file}));
+    reader.StartPass();
+    plaidio::FileWriter writer({out_file});
+    // Chunks arrive in any order. Hold back the ones that arrive early so the output keeps the input order.
+    std::map<size_t, plaidio::ChunkReader::Chunk> pending;
     constexpr size_t buffer_size_bytes = 4 << 20, buffer_size = buffer_size_bytes / sizeof(T);
     size_t buffer_index = 0;
-    auto buffer = (T*)aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, buffer_size_bytes);
+    auto buffer = plaidio::AllocateAligned(buffer_size_bytes);
     size_t write_count = 0;
-    size_t next_index = 0;
-    while (true) {
-        auto [ptr, size, _, index] = reader.Poll();
-        if (ptr == nullptr) {
-            CHECK(queue.empty());
-            break;
-        }
-        queue.emplace(ptr, size, index);
-        while (!queue.empty()) {
-            auto top = queue.top();
-            if (top.index != next_index) {
-                break;
-            }
-            queue.pop();
-            next_index += size;
-            // process buffer
-            size_t i = 0;
-            while (i < size) {
+    size_t next_offset = 0;
+    while (auto chunk = reader.Next()) {
+        pending.emplace(chunk->offset(), std::move(*chunk));
+        for (auto it = pending.begin(); it != pending.end() && it->first == next_offset; it = pending.erase(it)) {
+            const auto *ptr = reinterpret_cast<const T *>(it->second.data());
+            const size_t size = it->second.size() / sizeof(T);
+            next_offset += it->second.size();
+            for (size_t i = 0; i < size; i++) {
                 if (predicate(ptr[i])) {
-                    buffer[buffer_index] = ptr[i];
-                    buffer_index++;
+                    reinterpret_cast<T *>(buffer.get())[buffer_index++] = ptr[i];
                 }
                 if (buffer_size == buffer_index) {
-                    writer.Push(std::shared_ptr<T>(buffer, free), buffer_size);
+                    writer.Write(0, write_count * buffer_size_bytes, std::move(buffer), buffer_size_bytes);
                     write_count++;
-                    buffer = (T*)aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, buffer_size_bytes);
+                    buffer = plaidio::AllocateAligned(buffer_size_bytes);
                     buffer_index = 0;
                 }
-                i++;
             }
         }
     }
+    CHECK(pending.empty());
     size_t end_size = AlignUp(buffer_index * sizeof(T) + METADATA_SIZE);
     if (end_size > buffer_size_bytes) {
         // rare situation where the size of the metadata exceeds sizeof(T), resulting
         // in insufficient buffer size
-        buffer = (T*)realloc(buffer, end_size);
+        auto bigger = plaidio::AllocateAligned(end_size);
+        memcpy(bigger.get(), buffer.get(), buffer_index * sizeof(T));
+        buffer = std::move(bigger);
     }
-    MakeFileEndMarker((unsigned char *) buffer,
-                      end_size,
-                      buffer_index * sizeof(T));
-    writer.Push(std::shared_ptr<T>(buffer, free), end_size);
-    writer.Wait();
-    size_t file_size = (write_count + 1) * buffer_size_bytes;
+    MakeFileEndMarker(buffer.get(), end_size, buffer_index * sizeof(T));
+    writer.Write(0, write_count * buffer_size_bytes, std::move(buffer), end_size);
+    writer.Finish();
+    size_t file_size = write_count * buffer_size_bytes + end_size;
     size_t true_size = write_count * buffer_size_bytes + buffer_index * sizeof(T);
     return {out_file, in_file.file_index, true_size, file_size};
 }
@@ -85,7 +70,7 @@ std::vector<FileInfo> Filter(const std::vector<FileInfo> &files,
                              const std::string &prefix,
                              const std::function<bool(const T)> predicate) {
     auto result = parlay::map(parlay::iota(files.size()), [&](size_t i) {
-        return FilterFile(files[i], GetFileName(prefix, i), predicate);
+        return FilterFile(files[i], plaidio::Disks().PathFor(prefix, i), predicate);
     }, 1);
     return {result.begin(), result.end()};
 }

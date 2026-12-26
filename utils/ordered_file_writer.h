@@ -17,6 +17,8 @@
 #include "parlay/parallel.h"
 #include "parlay/alloc.h"
 
+#include "plaidio/disks.h"
+#include "plaidio/syscall.h"
 #include "utils/logger.h"
 #include "configs.h"
 #include "utils/file_info.h"
@@ -69,7 +71,7 @@ public:
             while (requests_in_ring > 0) {
                 io_uring_cqe *cqe;
                 if (reap_required) {
-                    SYSCALL(io_uring_wait_cqe(&ring, &cqe));
+                    PLAIDIO_SYSCALL(io_uring_wait_cqe(&ring, &cqe));
                 } else {
                     int res = io_uring_peek_cqe(&ring, &cqe);
                     if (res != 0) {
@@ -77,7 +79,7 @@ public:
                     }
                 }
                 io_uring_cqe_seen(&ring, cqe);
-                SYSCALL(cqe->res);
+                PLAIDIO_SYSCALL(cqe->res);
                 auto completed_request = (IOVectorRequest *) io_uring_cqe_get_data(cqe);
                 requests_in_ring--;
                 completed_request->Reset();
@@ -116,7 +118,7 @@ public:
                 need_submit = true;
             }
             if (need_submit) {
-                SYSCALL(io_uring_submit(&ring));
+                PLAIDIO_SYSCALL(io_uring_submit(&ring));
             }
         }
         io_uring_queue_exit(&ring);
@@ -157,7 +159,7 @@ public:
         // allocate memory for all buckets
         buckets = (Bucket*)malloc(bucket_count * sizeof(Bucket));
         for (size_t i = 0; i < bucket_count; i++) {
-            std::string f_name = GetFileName(prefix, i);
+            std::string f_name = plaidio::Disks().PathFor(prefix, i);
             // do a placement new since the std::mutex in a BucketData can't be copied or moved
             new(&buckets[i]) Bucket(f_name);
             buckets[i].request = NewRequest(buckets[i].current_file, 0);
@@ -283,11 +285,11 @@ private:
 
         explicit Bucket(std::string &file_name) {
             current_file = open(file_name.c_str(), O_WRONLY | O_DIRECT | O_CREAT, 0644);
-            SYSCALL(current_file);
+            PLAIDIO_SYSCALL(current_file);
         }
 
         ~Bucket() {
-            SYSCALL(close(current_file));
+            PLAIDIO_SYSCALL(close(current_file));
         }
 
         /**

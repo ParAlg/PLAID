@@ -4,9 +4,15 @@
 
 #include "benchmarks/io_benchmarks.h"
 
+#include <cstring>
 #include <map>
-#include "utils/unordered_file_writer.h"
-#include "utils/unordered_file_reader.h"
+#include <queue>
+#include "plaidio/chunk_reader.h"
+#include "plaidio/disks.h"
+#include "plaidio/fd_io.h"
+#include "plaidio/file_writer.h"
+#include "plaidio/syscall.h"
+#include "utils/file_utils.h"
 #include "utils/ordered_file_writer.h"
 #include "utils/command_line.h"
 #include "parlay/random.h"
@@ -69,29 +75,20 @@ void UnorderedReadTest(int argc, char **argv) {
     LOG(INFO) << "Starting reading " << files.size() << " files " << expected_size
               << " bytes " << (expected_size >> 30) << " GiB";
     timer.next("start benchmark");
-    using Reader = UnorderedFileReader<Type, READER_READ_SIZE>;
-    Reader reader;
-    reader.PrepFiles(files);
-    // FIXME: allocator is the bottleneck.
-    //  jemalloc performs worse than glibc (1/3) while mimalloc is much faster.
+    plaidio::ChunkReader reader(ToPlaidioFiles(files));
     size_t io_uring_size = ParseLong(argv[3]);
     size_t num_io_threads = ParseLong(argv[4]);
-    reader.Start(
-            UnorderedReaderConfig(
-                    num_io_threads,
-                    io_uring_size * 2,
-                    io_uring_size));
+    plaidio::ReadOptions options;
+    options.num_threads = num_io_threads;
+    options.max_requests = io_uring_size * 2;
+    options.queue_depth = io_uring_size;
+    reader.StartPass(options);
     size_t remaining_size = expected_size;
     const std::time_t time_limit = 30;
     const std::time_t start_time = std::time(nullptr);
     bool timeout = false;
-    while (true) {
-        auto [ptr, size, _, _2] = reader.Poll();
-        if (ptr == nullptr || size == 0) {
-            break;
-        }
-        reader.allocator.Free(ptr);
-        remaining_size -= size * sizeof(Type);
+    while (auto chunk = reader.Next()) {
+        remaining_size -= chunk->size();
         if (std::time(nullptr) - start_time >= time_limit) {
             timeout = true;
             break;
@@ -120,22 +117,26 @@ void UnorderedWriteTest(int argc, char **argv) {
     timer.next("experiment start");
     size_t io_uring_size = ParseLong(argv[4]);
     size_t num_io_threads = ParseLong(argv[5]);
-    UnorderedWriterConfig config;
-    config.io_uring_size = io_uring_size;
-    config.num_threads = num_io_threads;
-    UnorderedFileWriter<Type> writer(prefix, config);
+    plaidio::WriteOptions options;
+    options.io_uring_entries = io_uring_size;
+    options.num_threads = num_io_threads;
+    const size_t num_files = SSD_COUNT;
+    plaidio::FileWriter writer(plaidio::Disks().PathsFor(prefix, num_files), options);
     timer.next("preparing writes");
-    size_t totalWriteSize = TOTAL_WRITE_SIZE;
-    auto array = std::shared_ptr<Type>(
-            (Type *) aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, SINGLE_IO_SIZE), free);
+    auto pattern = plaidio::AllocateAligned(SINGLE_IO_SIZE);
+    auto *array = reinterpret_cast<Type *>(pattern.get());
     for (size_t i = 0; i < SINGLE_IO_SIZE / sizeof(Type); i++) {
-        array.get()[i] = (Type) (i * i - 5 * i - 1);
+        array[i] = (Type) (i * i - 5 * i - 1);
     }
     timer.next("starting to write");
-    for (size_t i = 0; i < totalWriteSize / SINGLE_IO_SIZE; i++) {
-        writer.Push(array, SINGLE_IO_SIZE / sizeof(Type));
-    }
-    writer.Wait();
+    // The writer owns and frees every buffer it is given, so each write gets its own copy of the pattern.
+    // Write k goes to file k % num_files, after the writes before it in that file.
+    parlay::parallel_for(0, TOTAL_WRITE_SIZE / SINGLE_IO_SIZE, [&](size_t k) {
+        auto buffer = plaidio::AllocateAligned(SINGLE_IO_SIZE);
+        memcpy(buffer.get(), pattern.get(), SINGLE_IO_SIZE);
+        writer.Write(k % num_files, k / num_files * SINGLE_IO_SIZE, std::move(buffer), SINGLE_IO_SIZE);
+    }, 1);
+    writer.Finish();
     double time_elapsed = timer.next_time();
     double throughput = (double) TOTAL_WRITE_SIZE / 1e9 / time_elapsed;
     LOG(INFO) << "Throughput: " << throughput;
@@ -228,7 +229,7 @@ void LargeReadTest(int argc, char **argv) {
     while (true) {
         while (requests_in_ring < max_requests_in_ring) {
             auto sqe = io_uring_get_sqe(&ring);
-            SYSCALL((ptrdiff_t) sqe);
+            PLAIDIO_SYSCALL((ptrdiff_t) sqe);
             size_t file_index = file_distribution(rng);
             FileInfo file = files[file_index];
             auto buffer = buffers.front();
@@ -244,14 +245,14 @@ void LargeReadTest(int argc, char **argv) {
         while (requests_in_ring > 0) {
             struct io_uring_cqe *cqe;
             if (requests_in_ring == max_requests_in_ring) {
-                SYSCALL(io_uring_wait_cqe(&ring, &cqe));
+                PLAIDIO_SYSCALL(io_uring_wait_cqe(&ring, &cqe));
             } else {
                 int res = io_uring_peek_cqe(&ring, &cqe);
                 if (res != 0) {
                     break;
                 }
             }
-            SYSCALL(cqe->res);
+            PLAIDIO_SYSCALL(cqe->res);
             requests_in_ring--;
             io_uring_cqe_seen(&ring, cqe);
             buffers.push((Buffer *) io_uring_cqe_get_data(cqe));

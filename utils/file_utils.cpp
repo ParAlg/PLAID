@@ -2,52 +2,29 @@
 // Created by peter on 3/2/24.
 //
 
-#include <filesystem>
 #include <sys/stat.h>
 #include <fcntl.h>
-#include <set>
-#include <random>
 
 #include "parlay/parallel.h"
 
 #include "file_utils.h"
+#include "plaidio/syscall.h"
 #include "utils/logger.h"
 
-using std::filesystem::directory_iterator;
-using std::filesystem::path;
-
-/**
- * Find files whose name begin with the specified prefix.
- *
- * @param prefix All files that begin with prefix will be included in the result
- * @param parallel Whether to do this in parallel. Currently not used.
- * @return A list of file information.
- *   Note that we also get the file size as a by-product of iterating through the directory.
- */
-[[nodiscard]] std::vector<FileInfo> FindFiles(const std::string &prefix, bool parallel) {
-    // TODO: if this ever becomes the bottleneck, iterate through all SSDs in parallel
+std::vector<FileInfo> FindFiles(const std::string &prefix) {
     std::vector<FileInfo> result;
-    const auto ssd_list = GetSSDList();
-    // go through every SSD
-    for (const std::string &ssd_name: ssd_list) {
-        path p(ssd_name);
-        for (auto const &dir_entry: directory_iterator{p}) {
-            auto path_str = dir_entry.path().string();
-            size_t index = path_str.find("/" + prefix);
-            if (index != std::string::npos) {
-                size_t file_index = 0;
-                // Usually the part after the prefix is the index, but if it's empty, we just ignore it.
-                auto index_substring = path_str.substr(index + 1 + prefix.size());
-                if (!index_substring.empty()) {
-                    file_index = std::stol(index_substring);
-                }
-                result.emplace_back(path_str, file_index, 0, dir_entry.file_size());
-            }
-        }
+    for (const auto &f: plaidio::Disks().Find(prefix)) {
+        result.emplace_back(f.path, f.index, 0, f.size);
     }
-    std::sort(result.begin(), result.end(), [](const FileInfo &a, const FileInfo &b) {
-        return a.file_index < b.file_index;
-    });
+    return result;
+}
+
+std::vector<plaidio::FileInfo> ToPlaidioFiles(const std::vector<FileInfo> &files) {
+    std::vector<plaidio::FileInfo> result;
+    result.reserve(files.size());
+    for (const auto &f: files) {
+        result.push_back({f.file_name, f.file_index, f.file_size});
+    }
     return result;
 }
 
@@ -79,75 +56,6 @@ void GetFileInfo(std::vector<FileInfo> &info, bool eof_marker, bool compute_befo
     }
 }
 
-std::vector<std::string> ssd_list;
-
-void PopulateSSDList() {
-    PopulateSSDList(SSD_COUNT, false, false);
-}
-
-void PopulateSSDList(size_t count, bool random, bool verbose) {
-    CHECK(count <= SSD_COUNT);
-    CHECK(ssd_list.empty());
-    std::set<size_t> chosen;
-    if (random) {
-        std::random_device rd;
-        std::mt19937 rng(rd());
-        std::uniform_int_distribution<size_t> distribution(0, SSD_COUNT - 1);
-        while (chosen.size() < count) {
-            chosen.insert(distribution(rng));
-        }
-    } else {
-        for (size_t i = 0; i < count; i++) {
-            chosen.insert(i);
-        }
-    }
-    std::vector<int> ssd_numbers(chosen.begin(), chosen.end());
-    PopulateSSDList(ssd_numbers, verbose);
-}
-
-void PopulateSSDList(const std::vector<int> &ssd_numbers, bool verbose) {
-    CHECK(!ssd_numbers.empty());
-    std::string num_string;
-    for (int num: ssd_numbers) {
-        num_string += std::to_string(num) + ",";
-    }
-    if (verbose) {
-        LOG(INFO) << "SSD numbers: " << num_string;
-    }
-    char buffer[1024];
-    for (size_t i: ssd_numbers) {
-        sprintf(buffer, SSD_ROOT.c_str(), i);
-        ssd_list.emplace_back(buffer);
-    }
-    std::ostringstream imploded;
-    std::copy(ssd_list.begin(), ssd_list.end(),
-              std::ostream_iterator<std::string>(imploded, " "));
-    if (verbose) {
-        LOG(INFO) << "SSDs used: " << imploded.str();
-    }
-}
-
-void CheckSSDList() {
-    if (ssd_list.empty()) {
-        [[unlikely]]
-        LOG(WARNING) << "Number of SSDs to use is not specified. Defaulting to all of them.";
-        PopulateSSDList();
-    }
-}
-
-/**
- * Generate a file name and, in doing so, assign it to a SSD in a round-robin fashion
- *
- * @param prefix
- * @param file_number
- * @return
- */
-std::string GetFileName(const std::string &prefix, size_t file_number) {
-    CheckSSDList();
-    size_t ssd_number = file_number % ssd_list.size();
-    return ssd_list[ssd_number] + "/" + prefix + std::to_string(file_number);
-}
-
 /**
  * Read O_DIRECT_MULTIPLE bytes starting from the specified offset of the file
  *
@@ -157,13 +65,13 @@ std::string GetFileName(const std::string &prefix, size_t file_number) {
  */
 void ReadFileOnce(const std::string &file_name, void *buffer, size_t offset) {
     int fd = open(file_name.c_str(), O_RDONLY | O_DIRECT);
-    SYSCALL(fd);
+    PLAIDIO_SYSCALL(fd);
     CHECK(offset % O_DIRECT_MULTIPLE == 0)
                 << "File read offset is " << offset << ", which is not a multiple of " << O_DIRECT_MULTIPLE;
     auto res = lseek64(fd, (long) offset, SEEK_SET);
     CHECK(res != off64_t(-1)) << std::strerror(errno) << " " << file_name << " at offset " << offset;
-    SYSCALL(read(fd, buffer, O_DIRECT_MULTIPLE));
-    SYSCALL(close(fd));
+    PLAIDIO_SYSCALL(read(fd, buffer, O_DIRECT_MULTIPLE));
+    PLAIDIO_SYSCALL(close(fd));
 }
 
 /**
@@ -179,19 +87,19 @@ void ReadFileOnce(const std::string &file_name, void *buffer, size_t offset) {
  */
 void ReadFileOnce(const std::string &file_name, void *buffer, size_t start, size_t read_size) {
     int fd = open(file_name.c_str(), O_RDONLY | O_DIRECT);
-    SYSCALL(fd);
+    PLAIDIO_SYSCALL(fd);
     size_t start_aligned = AlignDown(start);
     size_t end = start + read_size;
     // compute the nearest aligned byte
     size_t end_aligned = AlignUp(end);
     size_t aligned_read_size = end_aligned - start_aligned;
     auto res = lseek64(fd, (long) start_aligned, SEEK_SET);
-    SYSCALL(res);
+    PLAIDIO_SYSCALL(res);
     // read everything into a temporary buffer and then copy the data to the original buffer
     unsigned char temp_buffer[aligned_read_size];
-    SYSCALL(read(fd, temp_buffer, O_DIRECT_MULTIPLE));
+    PLAIDIO_SYSCALL(read(fd, temp_buffer, O_DIRECT_MULTIPLE));
     memcpy(buffer, temp_buffer + (start - start_aligned), read_size);
-    SYSCALL(close(fd));
+    PLAIDIO_SYSCALL(close(fd));
 }
 
 /**
@@ -206,20 +114,15 @@ void *ReadEntireFile(const std::string &file_name, size_t read_size) {
     read_size = AlignUp(read_size);
     void *buffer = std::aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, read_size);
     int fd = open(file_name.c_str(), O_RDONLY | O_DIRECT);
-    SYSCALL(fd);
+    PLAIDIO_SYSCALL(fd);
     // reads cannot exceed 2147479552 bytes on Linux, so we need this loop to perform multiple reads
     size_t result_size = 0;
     while (result_size < read_size) {
         size_t cur_size = read(fd, (char*)buffer + result_size, read_size - result_size);
-        SYSCALL(cur_size);
+        PLAIDIO_SYSCALL(cur_size);
         result_size += cur_size;
     }
     return buffer;
-}
-
-std::vector<std::string> GetSSDList() {
-    CheckSSDList();
-    return ssd_list;
 }
 
 void ComputeBeforeSize(std::vector<FileInfo> &files) {
@@ -251,27 +154,6 @@ double GetThroughput(const std::vector<FileInfo> &files, double time) {
 
 inline size_t GetFileSize(const std::string &file_name) {
     struct stat stat_buf;
-    SYSCALL(stat(file_name.c_str(), &stat_buf));
+    PLAIDIO_SYSCALL(stat(file_name.c_str(), &stat_buf));
     return stat_buf.st_size;
-}
-
-void Read(int fd, void *buffer, size_t read_size) {
-    // Loop for large buffers for both read/write.
-    auto *p = static_cast<unsigned char*>(buffer);
-    while (read_size > 0) {
-        auto n = read(fd, p, read_size);
-        CHECK(n > 0);
-        p += n;
-        read_size -= static_cast<size_t>(n);
-    }
-}
-
-void Write(int fd, const void *buffer, size_t write_size) {
-    auto *p = static_cast<const unsigned char*>(buffer);
-    while (write_size > 0) {
-        auto n = write(fd, p, write_size);
-        CHECK(n > 0);
-        p += n;
-        write_size -= static_cast<size_t>(n);
-    }
 }

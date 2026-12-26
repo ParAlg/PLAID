@@ -6,8 +6,13 @@
 #include "parlay/parallel.h"
 #include "parlay/sequence.h"
 #include "parlay/primitives.h"
-#include "utils/unordered_file_writer.h"
+#include "absl/log/check.h"
+#include "configs.h"
+#include "plaidio/disks.h"
+#include "plaidio/fd_io.h"
+#include "plaidio/file_writer.h"
 
+#include <cstring>
 #include <random>
 #include <cstdlib>
 
@@ -166,32 +171,38 @@ template parlay::sequence<int64_t> GenerateExponentialDistribution(size_t, doubl
 template parlay::sequence<uint32_t> GenerateExponentialDistribution(size_t, double);
 template parlay::sequence<int32_t> GenerateExponentialDistribution(size_t, double);
 
+// Buffer k of a striped file set goes to file k % SSD_COUNT, after the buffers before it in that file.
+// All buffers but the last must have the same size.
+inline void WriteBuffer(plaidio::FileWriter &writer, size_t k, size_t buffer_bytes, plaidio::AlignedBuffer buffer,
+                        size_t size) {
+    writer.Write(k % SSD_COUNT, k / SSD_COUNT * buffer_bytes, std::move(buffer), size);
+}
+
 template<typename T>
 void WriteNumbers(const std::string &prefix, size_t n, const T *data) {
-    UnorderedFileWriter<T> writer(prefix);
+    plaidio::FileWriter writer(plaidio::Disks().PathsFor(prefix, SSD_COUNT));
     constexpr auto WRITE_SIZE = 4 << 20;
     const auto step = WRITE_SIZE / sizeof(T);
     for (size_t i = 0; i < n; i += step) {
-        T *buffer = (T *) std::aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, WRITE_SIZE);
-        memcpy(buffer, data + i, WRITE_SIZE);
-        std::shared_ptr<T> temp(buffer, free);
-        writer.Push(temp, step);
+        auto buffer = plaidio::AllocateAligned(WRITE_SIZE);
+        memcpy(buffer.get(), data + i, WRITE_SIZE);
+        WriteBuffer(writer, i / step, WRITE_SIZE, std::move(buffer), WRITE_SIZE);
     }
-    writer.Close();
+    writer.Finish();
 }
 
 template<typename T>
 void WriteNumbers(const std::string &prefix, size_t n, const std::function<parlay::sequence<T>(size_t)> &generator) {
-    UnorderedFileWriter<T> writer(prefix);
+    plaidio::FileWriter writer(plaidio::Disks().PathsFor(prefix, SSD_COUNT));
     constexpr auto WRITE_SIZE = 4 << 20;
     const auto step = WRITE_SIZE / sizeof(T);
     parlay::parallel_for(0, n / step, [&](size_t i) {
-        T *buffer = (T *) std::aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, WRITE_SIZE);
+        auto buffer = plaidio::AllocateAligned(WRITE_SIZE);
         auto seq = generator(step);
-        memcpy(buffer, seq.data(), WRITE_SIZE);
-        std::shared_ptr<T> temp(buffer, free);
-        writer.Push(temp, step);
+        memcpy(buffer.get(), seq.data(), WRITE_SIZE);
+        WriteBuffer(writer, i, WRITE_SIZE, std::move(buffer), WRITE_SIZE);
     }, 1);
+    writer.Finish();
 }
 
 template<typename T>
@@ -211,7 +222,7 @@ void GenerateExponentialRandomNumbers(const std::string &prefix, size_t n, doubl
 template<typename T>
 void GenerateUniformRandomNumbers(const std::string &prefix, size_t count, T limit_max) {
     const size_t GRANULARITY = 1 << 20;
-    UnorderedFileWriter<T> writer(prefix);
+    plaidio::FileWriter writer(plaidio::Disks().PathsFor(prefix, SSD_COUNT));
     CHECK(count % GRANULARITY == 0) << "Can only generate numbers that are a multiple of " << GRANULARITY;
     std::atomic<int64_t> num_blocks = (int64_t) (count / GRANULARITY);
     parlay::parallel_for(0, parlay::num_workers(), [&](size_t _) {
@@ -227,14 +238,15 @@ void GenerateUniformRandomNumbers(const std::string &prefix, size_t count, T lim
             if (current <= 0) {
                 return;
             }
-            std::shared_ptr<T> result((T *) aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, GRANULARITY * sizeof(T)), free);
+            auto result = plaidio::AllocateAligned(GRANULARITY * sizeof(T));
+            auto *numbers = reinterpret_cast<T *>(result.get());
             for (size_t i = 0; i < GRANULARITY; i++) {
-                result.get()[i] = distribution(rng);
+                numbers[i] = distribution(rng);
             }
-            writer.Push(result, GRANULARITY);
+            WriteBuffer(writer, current - 1, GRANULARITY * sizeof(T), std::move(result), GRANULARITY * sizeof(T));
         }
     }, 1);
-    writer.Close();
+    writer.Finish();
 }
 
 template void GenerateUniformRandomNumbers<int64_t>(const std::string &prefix, size_t count, int64_t limit);

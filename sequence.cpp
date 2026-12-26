@@ -2,6 +2,7 @@
 // Created by peter on 8/14/24.
 //
 
+#include "plaidio/cli.h"
 #include "utils/command_line.h"
 #include <map>
 #include <functional>
@@ -107,7 +108,7 @@ void RunFilter(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
-    ParseGlobalArguments(argc, argv);
+    plaidio::SetDisks(plaidio::ParseDiskFlags(argc, argv));
     if (argc < 2) {
         show_usage:
         LOG(ERROR) << "Usage: " << argv[0] << " <gen|run> <command-specific options>";

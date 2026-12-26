@@ -8,7 +8,7 @@ CMake support is planned but not implemented yet.
 
 ## Setup 
 
-All SSDs are assumed to reside in `/mnt/ssd%d`. This can be changed in `configs.h`, where `SSD_ROOT` and `SSD_COUNT` control the location and number of SSDs. These need to be adjusted so that the program can function properly. On devices without a multidisk setup, simply create a directory `/mnt/ssd0` and set `SSD_COUNT` to 1.
+Disk handling comes from [plaidio](https://github.com/lihaohong6/plaidio), which `WORKSPACE.bazel` pins. All SSDs are assumed to reside in `/mnt/ssd0`, `/mnt/ssd1`, ... Choose which ones to use with `--ssd=0,1,5` or `--num_ssd=N` before the command, e.g. `./bazel-bin/sample_sort --ssd=0,1 run nums result`. On devices without a multidisk setup, simply create a directory `/mnt/ssd0` and pass `--ssd=0`.
 
 ## Running sample sort
 Run the following commands.

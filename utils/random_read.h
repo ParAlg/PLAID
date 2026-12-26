@@ -13,6 +13,7 @@
 
 #include "configs.h"
 #include "utils/file_utils.h"
+#include "plaidio/syscall.h"
 #include "utils/logger.h"
 
 constexpr size_t GetRandomBatchReadBufferSize(size_t size) {
@@ -42,7 +43,7 @@ parlay::sequence<T> RandomBatchRead(const std::vector<FileInfo> &files,
     int fds[num_files];
     parlay::parallel_for(0, num_files, [&](size_t i) {
         fds[i] = open(files[i].file_name.c_str(), O_RDONLY | O_DIRECT);
-        SYSCALL(fds[i]);
+        PLAIDIO_SYSCALL(fds[i]);
     }, 1);
 
     const size_t num_threads = parlay::num_workers();
@@ -68,7 +69,7 @@ parlay::sequence<T> RandomBatchRead(const std::vector<FileInfo> &files,
         // If there are too many threads, io_uring_queue_init will fail due to insufficient locked memory
         const unsigned IO_URING_ENTRIES = 512;
         struct io_uring ring;
-        SYSCALL(io_uring_queue_init(IO_URING_ENTRIES, &ring, IORING_SETUP_SINGLE_ISSUER));
+        PLAIDIO_SYSCALL(io_uring_queue_init(IO_URING_ENTRIES, &ring, IORING_SETUP_SINGLE_ISSUER));
         size_t i = segment_start, pending_requests = 0, requests_in_ring = 0;
         while (i < segment_end || requests_in_ring > 0) {
             // there are available buffers and remaining requests; keep submitting
@@ -89,7 +90,7 @@ parlay::sequence<T> RandomBatchRead(const std::vector<FileInfo> &files,
                 pending_requests++;
                 if (pending_requests == IO_URING_ENTRIES || i == segment_end) {
                     int submitted = io_uring_submit(&ring);
-                    SYSCALL(submitted);
+                    PLAIDIO_SYSCALL(submitted);
                     requests_in_ring += submitted;
                     pending_requests = 0;
                 }
@@ -99,7 +100,7 @@ parlay::sequence<T> RandomBatchRead(const std::vector<FileInfo> &files,
             while (requests_in_ring > 0) {
                 struct io_uring_cqe *cqe;
                 if (wait) {
-                    SYSCALL(io_uring_wait_cqe(&ring, &cqe));
+                    PLAIDIO_SYSCALL(io_uring_wait_cqe(&ring, &cqe));
                     wait = false;
                 } else {
                     int result = io_uring_peek_cqe(&ring, &cqe);
@@ -107,7 +108,7 @@ parlay::sequence<T> RandomBatchRead(const std::vector<FileInfo> &files,
                         break;
                     }
                 }
-                SYSCALL(cqe->res);
+                PLAIDIO_SYSCALL(cqe->res);
                 io_uring_cqe_seen(&ring, cqe);
                 requests_in_ring--;
                 auto buffer_index = reinterpret_cast<size_t>(io_uring_cqe_get_data(cqe));

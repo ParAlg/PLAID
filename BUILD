@@ -6,6 +6,7 @@ cc_binary(
         "//utils:command_line",
         "//utils:io_utils",
         "//utils:random_number_generator",
+        "@plaidio//plaidio:cli",
     ],
 )
 
@@ -15,6 +16,7 @@ cc_binary(
     deps = [
         "//scatter_gather_algorithms:permutation",
         "//utils:command_line",
+        "@plaidio//plaidio:cli",
     ],
 )
 
@@ -28,6 +30,7 @@ cc_binary(
         "//utils:command_line",
         "//utils:io_utils",
         "@com_google_absl//absl/log",
+        "@plaidio//plaidio:cli",
     ],
 )
 
@@ -44,6 +47,7 @@ cc_binary(
         "//utils:logger",
         "//utils:random_number_generator",
         "//utils:random_read",
+        "@plaidio//plaidio:cli",
     ],
 )
 

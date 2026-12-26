@@ -17,6 +17,8 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":io_utils",
+        "//:config",
+        "@com_google_absl//absl/log:check",
         "@parlaylib//parlay:parallel",
         "@parlaylib//parlay:sequence",
     ],
@@ -29,9 +31,9 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":file_info",
+        ":file_utils",
         ":ordered_file_writer",
-        ":unordered_file_reader",
-        ":unordered_file_writer",
+        "@plaidio//plaidio",
     ],
 )
 
@@ -50,25 +52,8 @@ cc_library(
         ":logger",
         "//:config",
         "@parlaylib//parlay:primitives",
-    ],
-)
-
-cc_library(
-    name = "unordered_file_writer",
-    srcs = ["unordered_file_writer.h"],
-    deps = [
-        ":file_utils",
-        ":logger",
-        ":simple_queue",
-    ],
-)
-
-cc_library(
-    name = "unordered_file_reader",
-    srcs = ["unordered_file_reader.h"],
-    deps = [
-        ":logger",
-        ":simple_queue",
+        "@plaidio//plaidio:disks",
+        "@plaidio//plaidio:syscall",
     ],
 )
 
@@ -78,10 +63,13 @@ cc_library(
     deps = [
         ":aligned_type_allocator",
         ":file_info",
+        ":file_utils",
         ":logger",
         ":simple_queue",
         "//:config",
         "@parlaylib//parlay:primitives",
+        "@plaidio//plaidio:disks",
+        "@plaidio//plaidio:syscall",
     ],
 )
 
@@ -107,6 +95,7 @@ cc_library(
         ":file_utils",
         "@com_google_absl//absl/log",
         "@parlaylib//parlay:sequence",
+        "@plaidio//plaidio:syscall",
     ],
 )
 
@@ -115,11 +104,6 @@ cc_library(
     srcs = ["command_line.cpp"],
     hdrs = ["command_line.h"],
     visibility = ["//visibility:public"],
-    deps = [
-        ":file_utils",
-        "//:config",
-        "@com_google_absl//absl/log",
-    ],
 )
 
 cc_library(

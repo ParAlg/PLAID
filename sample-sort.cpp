@@ -6,8 +6,11 @@
 
 #include "scatter_gather_algorithms/sample_sort.h"
 #include "utils/random_number_generator.h"
+#include "plaidio/cli.h"
 #include "utils/command_line.h"
-#include "utils/unordered_file_writer.h"
+#include "plaidio/disks.h"
+#include "plaidio/fd_io.h"
+#include "plaidio/file_writer.h"
 
 template<typename NumberType>
 struct DummyIterator {
@@ -161,8 +164,6 @@ void TestSampleSort(size_t count, bool regenerate) {
     VerifySortingResult<Type>(result_files, count, std::less<>());
 }
 
-void nop(void *ptr) {}
-
 /**
  * Write some small numbers to disk for testing purposes.
  *
@@ -170,24 +171,20 @@ void nop(void *ptr) {}
  * @param n Number of items to be generated
  */
 void GenerateSmallSample(const std::string &prefix, size_t n) {
-    auto nums = (size_t *) aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, n * sizeof(size_t));
-    {
-        auto perm = parlay::random_permutation(n, parlay::random(std::random_device()()));
-        parlay::parallel_for(0, n, [&](size_t i) {
-            nums[i] = perm[i];
-        });
-    }
-    UnorderedWriterConfig config;
-    config.num_threads = 2;
-    config.io_uring_size = 64;
-    UnorderedFileWriter<size_t> writer(prefix, config);
+    auto perm = parlay::random_permutation(n, parlay::random(std::random_device()()));
+    plaidio::WriteOptions options;
+    options.num_threads = 2;
+    options.io_uring_entries = 64;
+    plaidio::FileWriter writer(plaidio::Disks().PathsFor(prefix, SSD_COUNT), options);
     size_t step = std::min(1UL << 20, n);
-    for (size_t i = 0; i < n; i += step) {
-        writer.Push(std::shared_ptr<size_t>(nums + i, nop), std::min(step, n - i));
+    // Chunk k goes to file k % SSD_COUNT, after the chunks before it in that file.
+    for (size_t i = 0, k = 0; i < n; i += step, k++) {
+        size_t count = std::min(step, n - i);
+        auto buffer = plaidio::AllocateAligned(count * sizeof(size_t));
+        std::copy(perm.begin() + i, perm.begin() + i + count, reinterpret_cast<size_t *>(buffer.get()));
+        writer.Write(k % SSD_COUNT, k / SSD_COUNT * step * sizeof(size_t), std::move(buffer), count * sizeof(size_t));
     }
-    writer.Close();
-    writer.Wait();
-    free(nums);
+    writer.Finish();
 }
 
 DummyIterator<size_t> GetDummyArray(size_t n) {
@@ -280,7 +277,7 @@ void verify_result(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
-    ParseGlobalArguments(argc, argv);
+    plaidio::SetDisks(plaidio::ParseDiskFlags(argc, argv));
     if (argc < 2) {
         show_usage:
         LOG(ERROR) << "Usage: " << argv[0] << " <gen|run|verify> <command-specific options>";

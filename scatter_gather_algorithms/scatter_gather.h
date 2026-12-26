@@ -15,8 +15,10 @@
 #include "parlay/alloc.h"
 
 #include "configs.h"
+#include "plaidio/chunk_reader.h"
+#include "plaidio/disks.h"
+#include "plaidio/syscall.h"
 #include "utils/file_utils.h"
-#include "utils/unordered_file_reader.h"
 #include "utils/ordered_file_writer.h"
 #include "utils/type_allocator.h"
 
@@ -27,7 +29,7 @@ struct BucketedWriterConfig {
 };
 
 struct ScatterGatherConfig {
-    UnorderedReaderConfig reader_config;
+    plaidio::ReadOptions reader_config;
     BucketedWriterConfig bucketed_writer_config;
     // Prints detailed performance statistics
     bool benchmark_mode = false;
@@ -71,12 +73,10 @@ private:
             buckets[i] = (T *) bucket_allocator::alloc();
             buffer_index[i] = 0;
         }
-        while (true) {
-            auto [data, size, file_index, data_index] = reader.Poll();
-            if (data == nullptr) {
-                break;
-            }
-            const size_t index_start = files[file_index].before_size + data_index;
+        while (auto chunk = reader->Next()) {
+            const T *data = reinterpret_cast<const T *>(chunk->data());
+            const size_t size = chunk->size() / sizeof(T);
+            const size_t index_start = files[chunk->file_index()].before_size + chunk->offset() / sizeof(T);
             for (size_t i = 0; i < size; i++) {
                 // use binary search to find which bucket it belongs to
                 size_t bucket_index = assigner(data[i], index_start + i);
@@ -89,7 +89,6 @@ private:
                     buckets[bucket_index] = (T *) bucket_allocator::alloc();
                 }
             }
-            reader.allocator.Free(data);
         }
         // cleanup partially full buckets
         for (size_t i = 0; i < num_buckets; i++) {
@@ -117,8 +116,8 @@ private:
         size_t n = file_info.true_size / sizeof(T);
         processor(&buffer, n);
         int fd = open(target_file.c_str(), O_WRONLY | O_DIRECT | O_CREAT, 0644);
-        SYSCALL(fd);
-        SYSCALL(write(fd, buffer, file_info.file_size));
+        PLAIDIO_SYSCALL(fd);
+        PLAIDIO_SYSCALL(write(fd, buffer, file_info.file_size));
         close(fd);
         // FIXME: this is very expensive because munmap is called every time
         free(buffer);
@@ -126,7 +125,7 @@ private:
     }
 
     // reader for the input files
-    UnorderedFileReader<T> reader;
+    std::unique_ptr<plaidio::ChunkReader> reader;
     // writer to handle all the buckets created in phase 1 of sample sort
     OrderedFileWriter<T, SAMPLE_SORT_BUCKET_SIZE> intermediate_writer;
 
@@ -165,10 +164,10 @@ private:
                     }
                     auto [index, pointer] = res;
                     FileInfo file = bucket_list[index];
-                    auto file_name = GetFileName(result_prefix, index);
+                    auto file_name = plaidio::Disks().PathFor(result_prefix, index);
                     int fd = open(file_name.c_str(), O_WRONLY | O_DIRECT | O_CREAT, 0644);
-                    SYSCALL(fd);
-                    SYSCALL(write(fd, pointer, file.file_size));
+                    PLAIDIO_SYSCALL(fd);
+                    PLAIDIO_SYSCALL(write(fd, pointer, file.file_size));
                     close(fd);
                     free(pointer);
                     results[index] = {file_name, bucket_list[index]};
@@ -230,8 +229,8 @@ private:
                 // reap read
                 if (need_reap_read) {
                     struct io_uring_cqe *cqe;
-                    SYSCALL(io_uring_wait_cqe(&read_ring, &cqe));
-                    SYSCALL(cqe->res);
+                    PLAIDIO_SYSCALL(io_uring_wait_cqe(&read_ring, &cqe));
+                    PLAIDIO_SYSCALL(cqe->res);
                     io_uring_cqe_seen(&read_ring, cqe);
                     close(current.fd);
                     need_process = true;
@@ -246,7 +245,7 @@ private:
                 if (need_submit_read) {
                     const auto &file_info = bucket_list[index];
                     next.fd = open(file_info.file_name.c_str(), O_RDONLY | O_DIRECT);
-                    SYSCALL(next.fd);
+                    PLAIDIO_SYSCALL(next.fd);
                     next.buffer = (T *) std::aligned_alloc(O_DIRECT_MEMORY_ALIGNMENT, file_info.file_size);
                     next.info = file_info;
                     next.info.file_index = index;
@@ -261,11 +260,11 @@ private:
                 // process
                 if (need_process) {
                     processor(&current.buffer, current.info.true_size / sizeof(T));
-                    current.info.file_name = GetFileName(result_prefix, current.info.file_index);
+                    current.info.file_name = plaidio::Disks().PathFor(result_prefix, current.info.file_index);
                     int fd = open(current.info.file_name.c_str(),
                                   O_DIRECT | O_WRONLY | O_CREAT,
                                   0644);
-                    SYSCALL(fd);
+                    PLAIDIO_SYSCALL(fd);
                     current.fd = fd;
                     need_submit_write = true;
                 } else {
@@ -275,10 +274,10 @@ private:
                 // reap write
                 if (need_reap_write) {
                     struct io_uring_cqe *cqe;
-                    SYSCALL(io_uring_wait_cqe(&write_ring, &cqe));
-                    SYSCALL(cqe->res);
+                    PLAIDIO_SYSCALL(io_uring_wait_cqe(&write_ring, &cqe));
+                    PLAIDIO_SYSCALL(cqe->res);
                     io_uring_cqe_seen(&write_ring, cqe);
-                    SYSCALL(close(previous.fd));
+                    PLAIDIO_SYSCALL(close(previous.fd));
                     free(previous.buffer);
                     results[previous.info.file_index] = previous.info;
                 }
@@ -302,7 +301,7 @@ private:
                  const std::vector<FileInfo> &bucket_list) {
         return parlay::tabulate(bucket_list.size(), [&](size_t i) {
             const auto &file_info = bucket_list[i];
-            auto result_name = GetFileName(result_prefix, i);
+            auto result_name = plaidio::Disks().PathFor(result_prefix, i);
             ProcessBucket(file_info, result_name, processor);
             return FileInfo(result_name, file_info);
         }, 1);
@@ -316,8 +315,8 @@ public:
                               const ProcessorFunction processor,
                               const ScatterGatherConfig &config) {
         parlay::internal::timer timer("Scatter gather internal", true);
-        reader.PrepFiles(input_files);
-        reader.Start(config.reader_config);
+        reader = std::make_unique<plaidio::ChunkReader>(ToPlaidioFiles(input_files));
+        reader->StartPass(config.reader_config);
         // FIXME: change this file name to a different one (possibly randomized?)
         size_t num_buckets = config.bucketed_writer_config.num_buckets;
         intermediate_writer.Initialize("spfx_", num_buckets, 1 << 20);

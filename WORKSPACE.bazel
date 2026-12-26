@@ -13,3 +13,11 @@ git_repository(
     remote = "https://github.com/ParAlg/parlaylib.git",
     strip_prefix = "include/",
 )
+
+# Disk, I/O and CLI utilities split out of utils/. To build against a local
+# checkout, pass --override_repository=plaidio=/path/to/plaidio.
+git_repository(
+    name = "plaidio",
+    commit = "5cc2e8de8592740a851176834f68a589c3bc71b7",
+    remote = "https://github.com/lihaohong6/plaidio.git",
+)

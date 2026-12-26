@@ -7,10 +7,20 @@
 
 #include <vector>
 #include <string>
+#include "plaidio/disks.h"
 #include "utils/file_info.h"
 #include "configs.h"
 
-std::vector<FileInfo> FindFiles(const std::string &prefix, bool parallel = false);
+/**
+ * The files of the striped set `prefix` on plaidio::Disks(), sorted by file index. Only file_size is filled in;
+ * call GetFileInfo for true_size and before_size.
+ */
+std::vector<FileInfo> FindFiles(const std::string &prefix);
+
+/**
+ * The same files in plaidio's form, e.g. for plaidio::ChunkReader.
+ */
+std::vector<plaidio::FileInfo> ToPlaidioFiles(const std::vector<FileInfo> &files);
 
 inline size_t GetFileSize(const std::string &file_name);
 
@@ -47,19 +57,10 @@ constexpr size_t AlignUp(size_t original) {
     return (original + O_DIRECT_MULTIPLE - 1) / O_DIRECT_MULTIPLE * O_DIRECT_MULTIPLE;
 }
 
-void Read(int fd, void* buffer, size_t read_size);
-void Write(int fd, const void *buffer, size_t write_size);
-
 void ReadFileOnce(const std::string &file_name, void* buffer, size_t offset);
 void ReadFileOnce(const std::string &file_name, void *buffer, size_t start, size_t read_size);
 
 void* ReadEntireFile(const std::string &file_name, size_t read_size);
-
-void PopulateSSDList();
-void PopulateSSDList(size_t count, bool random, bool verbose);
-void PopulateSSDList(const std::vector<int> &ssd_numbers, bool verbose);
-std::string GetFileName(const std::string &prefix, size_t file_number);
-std::vector<std::string> GetSSDList();
 
 void MakeFileEndMarker(unsigned char *buffer, size_t size, size_t real_size);
 

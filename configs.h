@@ -10,8 +10,8 @@
 
 constexpr size_t MAIN_MEMORY_SIZE = 400ULL * (1 << 30);
 
-const std::string SSD_ROOT = "/mnt/ssd%lu";
-// number of SSD directories in the file system
+// Number of files in a striped file set that the generators and writers create. The disk folders themselves
+// (/mnt/ssd<i>) come from plaidio::Disks(), chosen with --ssd / --num_ssd.
 constexpr size_t SSD_COUNT= 30;
 // number of SSDs that can be utilized in parallel; this is different from SSD_COUNT if RAID is used
 constexpr size_t SSD_PARALLELISM = SSD_COUNT;

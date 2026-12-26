@@ -7,6 +7,7 @@
  */
 #include "absl/log/log.h"
 #include "parlay/primitives.h"
+#include "plaidio/cli.h"
 #include "utils/command_line.h"
 #include "benchmarks/io_benchmarks.h"
 #include "benchmarks/in_memory_benchmarks.h"
@@ -90,7 +91,7 @@ std::map<std::string, std::function<void(int, char **)>> test_functions = {
         {"memory_bandwidth",      MemoryBandwidthTest}};
 
 int main(int argc, char **argv) {
-    ParseGlobalArguments(argc, argv);
+    plaidio::SetDisks(plaidio::ParseDiskFlags(argc, argv));
     if (argc < 2) {
         usage:
         std::cout << "Usage: " << argv[0] << " "
